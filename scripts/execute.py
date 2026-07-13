@@ -3,7 +3,19 @@
 Harness Step Executor — phase 내 step을 순차 실행하고 자가 교정한다.
 
 Usage:
-    python3 scripts/execute.py <phase-dir> [--push]
+    python scripts/execute.py <phase-dir> [--push]
+
+환경변수:
+    HARNESS_NO_GIT=1   git 브랜치/커밋/리뷰-diff를 건너뛴다.
+                       (이 repo가 git repo가 아니거나 부모 repo에 포함된 경우 사용.
+                        step 오케스트레이션·자가교정·index 갱신은 그대로 동작한다.)
+
+베이스: lecture/harness_engineering `main` 브랜치의 execute.py.
+적용 패치:
+  - Windows 콘솔 UTF-8 강제 (cp949 UnicodeEncodeError 회피).
+  - 모든 read_text/open/subprocess.run 에 encoding="utf-8".
+  - 모든 step 완료 후 advisory 리뷰(_run_review) — 비차단.
+  - HARNESS_NO_GIT 가드 — git 없는 repo 지원.
 """
 
 import argparse
@@ -20,6 +32,15 @@ from pathlib import Path
 from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# Windows 콘솔 기본 코덱(cp949)은 진행 표시 유니코드 기호(◐ ↻ ✓ 등)를 인코딩하지 못해
+# UnicodeEncodeError로 죽는다. stdout/stderr를 UTF-8로 강제한다.
+for _stream in (sys.stdout, sys.stderr):
+    with contextlib.suppress(AttributeError, ValueError):
+        _stream.reconfigure(encoding="utf-8")
+
+# git 없는/공유된 repo에서도 step 오케스트레이션을 쓰고 싶을 때 1로 설정.
+NO_GIT = os.environ.get("HARNESS_NO_GIT", "").strip() in ("1", "true", "yes")
 
 
 @contextlib.contextmanager
@@ -65,6 +86,7 @@ class StepExecutor:
         self._phase_dir_name = phase_dir_name
         self._top_index_file = self._phases_dir / "index.json"
         self._auto_push = auto_push
+        self._no_git = NO_GIT
 
         if not self._phase_dir.is_dir():
             print(f"ERROR: {self._phase_dir} not found")
@@ -87,6 +109,7 @@ class StepExecutor:
         guardrails = self._load_guardrails()
         self._ensure_created_at()
         self._execute_all_steps(guardrails)
+        self._run_review()
         self._finalize()
 
     # --- timestamps ---
@@ -108,15 +131,20 @@ class StepExecutor:
 
     def _run_git(self, *args) -> subprocess.CompletedProcess:
         cmd = ["git"] + list(args)
-        return subprocess.run(cmd, cwd=self._root, capture_output=True, text=True)
+        return subprocess.run(cmd, cwd=self._root, capture_output=True, text=True, encoding="utf-8")
 
     def _checkout_branch(self):
+        if self._no_git:
+            print("  (HARNESS_NO_GIT) git 브랜치 단계 생략")
+            return
+
         branch = f"feat-{self._phase_name}"
 
         r = self._run_git("rev-parse", "--abbrev-ref", "HEAD")
         if r.returncode != 0:
             print(f"  ERROR: git을 사용할 수 없거나 git repo가 아닙니다.")
             print(f"  {r.stderr.strip()}")
+            print(f"  Hint: 이 repo가 git이 아니라면 HARNESS_NO_GIT=1 로 실행하세요.")
             sys.exit(1)
 
         if r.stdout.strip() == branch:
@@ -134,6 +162,9 @@ class StepExecutor:
         print(f"  Branch: {branch}")
 
     def _commit_step(self, step_num: int, step_name: str):
+        if self._no_git:
+            return
+
         output_rel = f"phases/{self._phase_dir_name}/step{step_num}-output.json"
         index_rel = f"phases/{self._phase_dir_name}/index.json"
 
@@ -178,11 +209,11 @@ class StepExecutor:
         sections = []
         claude_md = ROOT / "CLAUDE.md"
         if claude_md.exists():
-            sections.append(f"## 프로젝트 규칙 (CLAUDE.md)\n\n{claude_md.read_text()}")
+            sections.append(f"## 프로젝트 규칙 (CLAUDE.md)\n\n{claude_md.read_text(encoding='utf-8')}")
         docs_dir = ROOT / "docs"
         if docs_dir.is_dir():
             for doc in sorted(docs_dir.glob("*.md")):
-                sections.append(f"## {doc.stem}\n\n{doc.read_text()}")
+                sections.append(f"## {doc.stem}\n\n{doc.read_text(encoding='utf-8')}")
         return "\n\n---\n\n".join(sections) if sections else ""
 
     @staticmethod
@@ -207,6 +238,10 @@ class StepExecutor:
                 f"\n## ⚠ 이전 시도 실패 — 아래 에러를 반드시 참고하여 수정하라\n\n"
                 f"{prev_error}\n\n---\n\n"
             )
+        commit_rule = (
+            "" if self._no_git
+            else f"6. 모든 변경사항을 커밋하라:\n   {commit_example}\n"
+        )
         return (
             f"당신은 {self._project} 프로젝트의 개발자입니다. 아래 step을 수행하세요.\n\n"
             f"{guardrails}\n\n---\n\n"
@@ -220,8 +255,7 @@ class StepExecutor:
             f"   - AC 통과 → \"completed\" + \"summary\" 필드에 이 step의 산출물을 한 줄로 요약\n"
             f"   - {self.MAX_RETRIES}회 수정 시도 후에도 실패 → \"error\" + \"error_message\" 기록\n"
             f"   - 사용자 개입이 필요한 경우 (API 키, 인증, 수동 설정 등) → \"blocked\" + \"blocked_reason\" 기록 후 즉시 중단\n"
-            f"6. 모든 변경사항을 커밋하라:\n"
-            f"   {commit_example}\n\n---\n\n"
+            f"{commit_rule}\n---\n\n"
         )
 
     # --- Claude 호출 ---
@@ -234,10 +268,14 @@ class StepExecutor:
             print(f"  ERROR: {step_file} not found")
             sys.exit(1)
 
-        prompt = preamble + step_file.read_text()
+        prompt = preamble + step_file.read_text(encoding="utf-8")
+        # 프롬프트를 argv 가 아니라 stdin 으로 넘긴다. Windows CreateProcess 의
+        # 커맨드라인 길이 한계(32767자)를 가드레일(CLAUDE.md+docs 자동주입)+step 본문이
+        # 넘기면 [WinError 206] 으로 터지기 때문(admin-api 처럼 컨텍스트가 큰 repo).
         result = subprocess.run(
-            ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "json", prompt],
-            cwd=self._root, capture_output=True, text=True, timeout=1800,
+            ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "json"],
+            input=prompt,
+            cwd=self._root, capture_output=True, text=True, encoding="utf-8", timeout=1800,
         )
 
         if result.returncode != 0:
@@ -251,7 +289,7 @@ class StepExecutor:
             "stdout": result.stdout, "stderr": result.stderr,
         }
         out_path = self._phase_dir / f"step{step_num}-output.json"
-        with open(out_path, "w") as f:
+        with open(out_path, "w", encoding="utf-8") as f:
             json.dump(output, f, indent=2, ensure_ascii=False)
 
         return output
@@ -264,6 +302,8 @@ class StepExecutor:
         print(f"  Phase: {self._phase_name} | Steps: {self._total}")
         if self._auto_push:
             print(f"  Auto-push: enabled")
+        if self._no_git:
+            print(f"  Git: disabled (HARNESS_NO_GIT)")
         print(f"{'='*60}")
 
     def _check_blockers(self):
@@ -378,26 +418,89 @@ class StepExecutor:
 
             self._execute_single_step(pending, guardrails)
 
+    # --- phase 리뷰 (finalize 전, advisory) ---
+
+    def _run_review(self):
+        """모든 step 완료 후 phase 전체 변경을 독립 리뷰한다.
+
+        비차단(advisory): 리뷰가 문제를 발견해도 phase는 이미 완료 상태다.
+        리뷰 리포트를 phases/{phase}/review.md 산출물로 남기는 것이 목적이다.
+        git 없는 repo(HARNESS_NO_GIT)에서는 diff 범위를 구할 수 없어 생략한다.
+        """
+        if self._no_git:
+            print("  (HARNESS_NO_GIT) 리뷰 단계 생략 — diff 범위 없음")
+            return
+
+        # base 브랜치 대비 이 phase가 만든 diff 범위를 구한다.
+        base = "main"
+        if self._run_git("rev-parse", "--verify", base).returncode != 0:
+            base = "HEAD~1"  # main이 없으면 직전 커밋 대비로 폴백
+        diff_range = f"{base}...HEAD"
+
+        # 리뷰 체크리스트: .claude/commands/review.md가 있으면 그대로 쓰고,
+        # 없으면 내장 체크리스트로 폴백한다.
+        review_cmd = ROOT / ".claude" / "commands" / "review.md"
+        if review_cmd.exists():
+            checklist = review_cmd.read_text(encoding="utf-8")
+        else:
+            checklist = (
+                "변경된 파일을 CLAUDE.md/ARCHITECTURE.md/ADR.md 기준으로 검증하라.\n"
+                "체크리스트: 아키텍처 준수 / 기술 스택 준수 / 테스트 존재 / "
+                "CRITICAL 규칙 / 빌드 가능. 각 항목 ✅/❌ 표로 출력하고 위반 시 수정안 제시."
+            )
+
+        out_rel = f"phases/{self._phase_dir_name}/review.md"
+        prompt = (
+            f"당신은 {self._project} 프로젝트의 코드 리뷰어입니다.\n"
+            f"이 phase('{self._phase_name}')가 base 브랜치 대비 만든 변경 전체를 리뷰하세요.\n"
+            f"변경 diff는 `git diff {diff_range}`로 확인할 수 있습니다.\n\n"
+            f"{checklist}\n\n---\n\n"
+            f"리뷰 결과를 마크다운 표로 작성해 `{out_rel}` 파일에 저장하라. "
+            f"(이 파일 작성 외에 코드를 수정하지 마라 — phase는 이미 완료되었고 리뷰는 advisory다.)"
+        )
+
+        with progress_indicator(f"Review: {self._phase_name} ({diff_range})") as pi:
+            result = subprocess.run(
+                ["claude", "-p", "--dangerously-skip-permissions",
+                 "--output-format", "json"],
+                input=prompt,
+                cwd=self._root, capture_output=True, text=True,
+                encoding="utf-8", timeout=900,
+            )
+            elapsed = int(pi.elapsed)
+
+        review_path = self._phase_dir / "review.md"
+        if result.returncode == 0 and review_path.exists():
+            print(f"  ✓ Review 완료 → {out_rel} [{elapsed}s]")
+        else:
+            # 리뷰는 advisory다. 실패해도 phase 완료를 막지 않는다.
+            print(f"  ⚠ Review 단계 실패/생략 (code {result.returncode}) [{elapsed}s] — phase 완료는 유지")
+            if result.stderr:
+                print(f"    stderr: {result.stderr[:300]}")
+
     def _finalize(self):
         index = self._read_json(self._index_file)
         index["completed_at"] = self._stamp()
         self._write_json(self._index_file, index)
         self._update_top_index("completed")
 
-        self._run_git("add", "-A")
-        if self._run_git("diff", "--cached", "--quiet").returncode != 0:
-            msg = f"chore({self._phase_name}): mark phase completed"
-            r = self._run_git("commit", "-m", msg)
-            if r.returncode == 0:
-                print(f"  ✓ {msg}")
+        if not self._no_git:
+            self._run_git("add", "-A")
+            if self._run_git("diff", "--cached", "--quiet").returncode != 0:
+                msg = f"chore({self._phase_name}): mark phase completed"
+                r = self._run_git("commit", "-m", msg)
+                if r.returncode == 0:
+                    print(f"  ✓ {msg}")
 
-        if self._auto_push:
-            branch = f"feat-{self._phase_name}"
-            r = self._run_git("push", "-u", "origin", branch)
-            if r.returncode != 0:
-                print(f"\n  ERROR: git push 실패: {r.stderr.strip()}")
-                sys.exit(1)
-            print(f"  ✓ Pushed to origin/{branch}")
+            if self._auto_push:
+                branch = f"feat-{self._phase_name}"
+                r = self._run_git("push", "-u", "origin", branch)
+                if r.returncode != 0:
+                    print(f"\n  ERROR: git push 실패: {r.stderr.strip()}")
+                    sys.exit(1)
+                print(f"  ✓ Pushed to origin/{branch}")
+        elif self._auto_push:
+            print("  (HARNESS_NO_GIT) --push 무시 — git 비활성")
 
         print(f"\n{'='*60}")
         print(f"  Phase '{self._phase_name}' completed!")
