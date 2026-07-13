@@ -1,4 +1,27 @@
-이 프로젝트는 Harness 프레임워크를 사용한다. 아래 워크플로우에 따라 작업을 진행하라.
+이 프로젝트는 Harness 프레임워크를 사용한다. **먼저 실행 모드를 정하고**, 그 다음 아래 워크플로우에 따라 작업을 진행하라.
+
+---
+
+## 0. 실행 모드 선택 (라우터)
+
+두 실행 모드가 있다. 작업 성격을 보고 **하나를 추천**하되, 최종 선택은 사용자에게 맡긴다.
+
+| | **하네스 모드** (이 문서 §A~E) | **SDD 모드** (Superpowers 체인) |
+|---|---|---|
+| 실행 | `execute.py` 헤드리스 `claude -p` 순차 | 현재 세션에서 서브에이전트 dispatch |
+| 리뷰 | phase 종료 후 2단계 리뷰(리뷰→수정, §E) | **task마다** 2단계 리뷰(구현≠리뷰 에이전트) |
+| 계획 | `phases/{task}/step{N}.md` + index.json | `docs/superpowers/plans/*.md` 체크박스 |
+| 컨텍스트 | 완료 step summary 누적 | task마다 신선한 서브에이전트 |
+| 진행 제어 | 무인 루프 (사람 개입 최소) | 사람이 task 사이 review gate |
+
+**하네스 모드 추천 신호:** 무인·배치 실행을 원함 / 여러 유사 task 반복 / 명세가 이미 잘게 쪼개져 있음 / 사람이 매 단계 볼 필요 없음.
+
+**SDD 모드 추천 신호:** 대화형·탐색적 작업 / 설계가 아직 유동적 / task마다 리뷰·검증이 중요 / 사람이 review gate에 개입하고 싶음.
+
+- **하네스 선택** → 아래 §A~E 흐름으로 진행한다.
+- **SDD 선택** → 이 문서를 벗어나 Superpowers 스킬 체인으로 넘긴다: `brainstorming → writing-plans → subagent-driven-development`. (하네스는 신규 코드를 만들지 않고 라우팅만 한다.)
+
+라우터는 **이유와 함께 한 모드를 추천**하고, 사용자가 확정하면 해당 흐름으로 들어간다.
 
 ---
 
@@ -46,8 +69,9 @@
 ```
 
 - `dir`: task 디렉토리명.
-- `status`: `"pending"` | `"completed"` | `"error"` | `"blocked"`. execute.py가 실행 중 자동으로 업데이트한다.
-- 타임스탬프(`completed_at`, `failed_at`, `blocked_at`)는 execute.py가 상태 변경 시 자동 기록한다. 생성 시 넣지 않는다.
+- `status`: `"pending"` | `"completed"` | `"error"` | `"blocked"` | `"needs-review"`. execute.py가 실행 중 자동으로 업데이트한다.
+- 타임스탬프(`completed_at`, `failed_at`, `blocked_at`, `review_at`)는 execute.py가 상태 변경 시 자동 기록한다. 생성 시 넣지 않는다.
+- `needs-review`: phase 종료 후 2단계 리뷰(§E)가 critical 문제를 발견했거나 수정 후 AC 재검증이 실패하면 설정된다. 사람이 `phases/{task}/review.json`을 보고 해결한 뒤 `pending`/`completed`로 되돌려 재개한다.
 
 #### D-2. `phases/{task-name}/index.json` (task 상세)
 
@@ -136,6 +160,11 @@ python3 scripts/execute.py {task-name}        # 순차 실행
 python3 scripts/execute.py {task-name} --push  # 실행 후 push
 ```
 
+환경변수:
+
+- `HARNESS_NO_GIT=1` — git repo가 아니거나 부모 repo에 포함된 경우. 브랜치/커밋/리뷰(diff 범위 없음)를 생략하고 step 오케스트레이션·자가교정·index 갱신은 그대로 동작한다.
+- `HARNESS_REVIEW_MODEL=<model>` — phase 종료 후 리뷰를 **다른 모델**로 돌려 독립성을 높인다(예: `claude-sonnet-5`). 미설정 시 기본 모델로 그냥 진행한다.
+
 execute.py가 자동으로 처리하는 것:
 
 - `feat-{task-name}` 브랜치 생성/checkout
@@ -143,9 +172,19 @@ execute.py가 자동으로 처리하는 것:
 - 컨텍스트 누적 — 완료된 step의 summary를 다음 step 프롬프트에 전달
 - 자가 교정 — 실패 시 최대 3회 재시도하며, 이전 에러 메시지를 프롬프트에 피드백
 - 2단계 커밋 — 코드 변경(`feat`)과 메타데이터(`chore`)를 분리 커밋
-- 타임스탬프 — started_at, completed_at, failed_at, blocked_at 자동 기록
+- 타임스탬프 — started_at, completed_at, failed_at, blocked_at, review_at 자동 기록
+- **phase 종료 후 2단계 리뷰** — 모든 step 완료 후 아래 리뷰가 자동으로 돈다.
+
+#### 2단계 리뷰 (리뷰 → 수정)
+
+1. **리뷰** — 독립 리뷰 에이전트가 phase 전체 diff를 검토해 두 산출물을 남긴다: `phases/{task}/review.json`(구조화 — severity: critical/major/minor) + `phases/{task}/review.md`(사람용).
+2. **분기** —
+   - `critical` 발견 → 수정하지 않고 phase를 **`needs-review`** 로 막고 **종료코드 3**으로 멈춘다(사람 개입).
+   - `major`/`minor`만 → 수정 에이전트가 반영하고 AC를 재검증한다. 통과하면 `fix(...)` 커밋 후 completed. 재검증 실패 시에도 `needs-review`.
+   - `HARNESS_NO_GIT`이면 diff 범위가 없어 리뷰 전체를 생략한다.
 
 에러 복구:
 
 - **error 발생 시**: `phases/{task-name}/index.json`에서 해당 step의 `status`를 `"pending"`으로 바꾸고 `error_message`를 삭제한 뒤 재실행한다.
 - **blocked 발생 시**: `blocked_reason`에 적힌 사유를 해결한 뒤, `status`를 `"pending"`으로 바꾸고 `blocked_reason`을 삭제한 뒤 재실행한다.
+- **needs-review 발생 시**(종료코드 3): `phases/{task-name}/review.json`의 지적사항을 해결한 뒤, phase `status`를 `"pending"`/`"completed"`로 되돌려 재개한다.
