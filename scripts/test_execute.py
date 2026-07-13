@@ -1,6 +1,9 @@
 """
 execute.py 리팩터링 안전망 테스트.
 리팩터링 전후 동작이 동일한지 검증한다.
+
+베이스: lecture/harness_engineering `main` 브랜치의 test_execute.py.
+추가: HARNESS_NO_GIT 가드 테스트(TestNoGitGuard).
 """
 
 import json
@@ -29,12 +32,12 @@ def tmp_project(tmp_path):
     phases_dir.mkdir()
 
     claude_md = tmp_path / "CLAUDE.md"
-    claude_md.write_text("# Rules\n- rule one\n- rule two")
+    claude_md.write_text("# Rules\n- rule one\n- rule two", encoding="utf-8")
 
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()
-    (docs_dir / "arch.md").write_text("# Architecture\nSome content")
-    (docs_dir / "guide.md").write_text("# Guide\nAnother doc")
+    (docs_dir / "arch.md").write_text("# Architecture\nSome content", encoding="utf-8")
+    (docs_dir / "guide.md").write_text("# Guide\nAnother doc", encoding="utf-8")
 
     return tmp_path
 
@@ -54,8 +57,8 @@ def phase_dir(tmp_project):
             {"step": 2, "name": "ui", "status": "pending"},
         ],
     }
-    (d / "index.json").write_text(json.dumps(index, indent=2, ensure_ascii=False))
-    (d / "step2.md").write_text("# Step 2: UI\n\nUI를 구현하세요.")
+    (d / "index.json").write_text(json.dumps(index, indent=2, ensure_ascii=False), encoding="utf-8")
+    (d / "step2.md").write_text("# Step 2: UI\n\nUI를 구현하세요.", encoding="utf-8")
 
     return d
 
@@ -126,14 +129,14 @@ class TestJsonHelpers:
     def test_save_ensures_ascii_false(self, tmp_path):
         p = tmp_path / "test.json"
         ex.StepExecutor._write_json(p, {"한글": "테스트"})
-        raw = p.read_text()
+        raw = p.read_text(encoding="utf-8")
         assert "한글" in raw
         assert "\\u" not in raw
 
     def test_save_indented(self, tmp_path):
         p = tmp_path / "test.json"
         ex.StepExecutor._write_json(p, {"a": 1})
-        raw = p.read_text()
+        raw = p.read_text(encoding="utf-8")
         assert "\n" in raw
 
     def test_load_nonexistent_raises(self, tmp_path):
@@ -187,7 +190,7 @@ class TestLoadGuardrails:
             phases_dir = tmp_path / "phases" / "dummy"
             phases_dir.mkdir(parents=True)
             idx = {"project": "T", "phase": "t", "steps": []}
-            (phases_dir / "index.json").write_text(json.dumps(idx))
+            (phases_dir / "index.json").write_text(json.dumps(idx), encoding="utf-8")
             inst = ex.StepExecutor.__new__(ex.StepExecutor)
             result = inst._load_guardrails()
         assert result == ""
@@ -199,18 +202,18 @@ class TestLoadGuardrails:
 
 class TestBuildStepContext:
     def test_includes_completed_with_summary(self, phase_dir):
-        index = json.loads((phase_dir / "index.json").read_text())
+        index = json.loads((phase_dir / "index.json").read_text(encoding="utf-8"))
         result = ex.StepExecutor._build_step_context(index)
         assert "Step 0 (setup): 프로젝트 초기화 완료" in result
         assert "Step 1 (core): 핵심 로직 구현" in result
 
     def test_excludes_pending(self, phase_dir):
-        index = json.loads((phase_dir / "index.json").read_text())
+        index = json.loads((phase_dir / "index.json").read_text(encoding="utf-8"))
         result = ex.StepExecutor._build_step_context(index)
         assert "ui" not in result
 
     def test_excludes_completed_without_summary(self, phase_dir):
-        index = json.loads((phase_dir / "index.json").read_text())
+        index = json.loads((phase_dir / "index.json").read_text(encoding="utf-8"))
         del index["steps"][0]["summary"]
         result = ex.StepExecutor._build_step_context(index)
         assert "setup" not in result
@@ -222,7 +225,7 @@ class TestBuildStepContext:
         assert result == ""
 
     def test_has_header(self, phase_dir):
-        index = json.loads((phase_dir / "index.json").read_text())
+        index = json.loads((phase_dir / "index.json").read_text(encoding="utf-8"))
         result = ex.StepExecutor._build_step_context(index)
         assert result.startswith("## 이전 Step 산출물")
 
@@ -246,6 +249,7 @@ class TestBuildPreamble:
         assert "이전 Step 산출물" in result
 
     def test_includes_commit_example(self, executor):
+        executor._no_git = False
         result = executor._build_preamble("", "")
         assert "feat(mvp):" in result
 
@@ -280,7 +284,7 @@ class TestUpdateTopIndex:
     def test_completed(self, executor, top_index):
         executor._top_index_file = top_index
         executor._update_top_index("completed")
-        data = json.loads(top_index.read_text())
+        data = json.loads(top_index.read_text(encoding="utf-8"))
         mvp = next(p for p in data["phases"] if p["dir"] == "0-mvp")
         assert mvp["status"] == "completed"
         assert "completed_at" in mvp
@@ -288,7 +292,7 @@ class TestUpdateTopIndex:
     def test_error(self, executor, top_index):
         executor._top_index_file = top_index
         executor._update_top_index("error")
-        data = json.loads(top_index.read_text())
+        data = json.loads(top_index.read_text(encoding="utf-8"))
         mvp = next(p for p in data["phases"] if p["dir"] == "0-mvp")
         assert mvp["status"] == "error"
         assert "failed_at" in mvp
@@ -296,7 +300,7 @@ class TestUpdateTopIndex:
     def test_blocked(self, executor, top_index):
         executor._top_index_file = top_index
         executor._update_top_index("blocked")
-        data = json.loads(top_index.read_text())
+        data = json.loads(top_index.read_text(encoding="utf-8"))
         mvp = next(p for p in data["phases"] if p["dir"] == "0-mvp")
         assert mvp["status"] == "blocked"
         assert "blocked_at" in mvp
@@ -304,16 +308,16 @@ class TestUpdateTopIndex:
     def test_other_phases_unchanged(self, executor, top_index):
         executor._top_index_file = top_index
         executor._update_top_index("completed")
-        data = json.loads(top_index.read_text())
+        data = json.loads(top_index.read_text(encoding="utf-8"))
         polish = next(p for p in data["phases"] if p["dir"] == "1-polish")
         assert polish["status"] == "pending"
 
     def test_nonexistent_dir_is_noop(self, executor, top_index):
         executor._top_index_file = top_index
         executor._phase_dir_name = "no-such-dir"
-        original = json.loads(top_index.read_text())
+        original = json.loads(top_index.read_text(encoding="utf-8"))
         executor._update_top_index("completed")
-        after = json.loads(top_index.read_text())
+        after = json.loads(top_index.read_text(encoding="utf-8"))
         for p_before, p_after in zip(original["phases"], after["phases"]):
             assert p_before["status"] == p_after["status"]
 
@@ -338,12 +342,14 @@ class TestCheckoutBranch:
         executor._run_git = fake_git
 
     def test_already_on_branch(self, executor):
+        executor._no_git = False
         self._mock_git(executor, [
             MagicMock(returncode=0, stdout="feat-mvp\n", stderr=""),
         ])
         executor._checkout_branch()  # should return without checkout
 
     def test_branch_exists_checkout(self, executor):
+        executor._no_git = False
         self._mock_git(executor, [
             MagicMock(returncode=0, stdout="main\n", stderr=""),
             MagicMock(returncode=0, stdout="", stderr=""),
@@ -352,6 +358,7 @@ class TestCheckoutBranch:
         executor._checkout_branch()
 
     def test_branch_not_exists_create(self, executor):
+        executor._no_git = False
         self._mock_git(executor, [
             MagicMock(returncode=0, stdout="main\n", stderr=""),
             MagicMock(returncode=1, stdout="", stderr="not found"),
@@ -360,6 +367,7 @@ class TestCheckoutBranch:
         executor._checkout_branch()
 
     def test_checkout_fails_exits(self, executor):
+        executor._no_git = False
         self._mock_git(executor, [
             MagicMock(returncode=0, stdout="main\n", stderr=""),
             MagicMock(returncode=1, stdout="", stderr=""),
@@ -370,6 +378,7 @@ class TestCheckoutBranch:
         assert exc_info.value.code == 1
 
     def test_no_git_exits(self, executor):
+        executor._no_git = False
         self._mock_git(executor, [
             MagicMock(returncode=1, stdout="", stderr="not a git repo"),
         ])
@@ -379,11 +388,58 @@ class TestCheckoutBranch:
 
 
 # ---------------------------------------------------------------------------
+# HARNESS_NO_GIT 가드 (이 repo의 머지 패치 — admin-api는 git repo가 아님)
+# ---------------------------------------------------------------------------
+
+class TestNoGitGuard:
+    def test_checkout_skipped_when_no_git(self, executor):
+        """_no_git=True 면 git을 한 번도 호출하지 않고 즉시 반환."""
+        executor._no_git = True
+        called = {"n": 0}
+        def fake_git(*args):
+            called["n"] += 1
+            return MagicMock(returncode=0, stdout="", stderr="")
+        executor._run_git = fake_git
+        executor._checkout_branch()
+        assert called["n"] == 0
+
+    def test_commit_skipped_when_no_git(self, executor):
+        """_no_git=True 면 커밋 단계가 git을 호출하지 않는다."""
+        executor._no_git = True
+        called = {"n": 0}
+        def fake_git(*args):
+            called["n"] += 1
+            return MagicMock(returncode=0, stdout="", stderr="")
+        executor._run_git = fake_git
+        executor._commit_step(2, "ui")
+        assert called["n"] == 0
+
+    def test_preamble_omits_commit_rule_when_no_git(self, executor):
+        """_no_git=True 면 preamble에 커밋 지시(규칙 6)가 빠진다."""
+        executor._no_git = True
+        result = executor._build_preamble("", "")
+        assert "커밋하라" not in result
+
+    def test_preamble_includes_commit_rule_when_git(self, executor):
+        executor._no_git = False
+        result = executor._build_preamble("", "")
+        assert "커밋하라" in result
+
+    def test_review_skipped_when_no_git(self, executor, capsys):
+        """_no_git=True 면 리뷰가 Claude를 띄우지 않고 생략된다."""
+        executor._no_git = True
+        with patch("subprocess.run") as mock_run:
+            executor._run_review()
+        mock_run.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # _commit_step (mocked)
 # ---------------------------------------------------------------------------
 
 class TestCommitStep:
     def test_two_phase_commit(self, executor):
+        executor._no_git = False
         calls = []
         def fake_git(*args):
             calls.append(args)
@@ -400,6 +456,7 @@ class TestCommitStep:
         assert "chore(mvp):" in commit_calls[1][2]
 
     def test_no_code_changes_skips_feat_commit(self, executor):
+        executor._no_git = False
         call_count = {"diff": 0}
         calls = []
         def fake_git(*args):
@@ -437,8 +494,12 @@ class TestInvokeClaude:
         assert "-p" in cmd
         assert "--dangerously-skip-permissions" in cmd
         assert "--output-format" in cmd
-        assert "PREAMBLE" in cmd[-1]
-        assert "UI를 구현하세요" in cmd[-1]
+        # 프롬프트는 argv 가 아니라 stdin(input=)으로 넘긴다 — Windows CreateProcess
+        # 커맨드라인 길이 한계(32767자, [WinError 206]) 회피.
+        assert "PREAMBLE" not in " ".join(cmd)
+        stdin_prompt = mock_run.call_args[1]["input"]
+        assert "PREAMBLE" in stdin_prompt
+        assert "UI를 구현하세요" in stdin_prompt
 
     def test_saves_output_json(self, executor):
         mock_result = MagicMock(returncode=0, stdout='{"ok": true}', stderr="")
@@ -449,7 +510,7 @@ class TestInvokeClaude:
 
         output_file = executor._phase_dir / "step2-output.json"
         assert output_file.exists()
-        data = json.loads(output_file.read_text())
+        data = json.loads(output_file.read_text(encoding="utf-8"))
         assert data["step"] == 2
         assert data["name"] == "ui"
         assert data["exitCode"] == 0
@@ -524,7 +585,7 @@ class TestCheckBlockers:
         d = tmp_project / "phases" / "test-phase"
         d.mkdir(exist_ok=True)
         index = {"project": "T", "phase": "test", "steps": steps}
-        (d / "index.json").write_text(json.dumps(index))
+        (d / "index.json").write_text(json.dumps(index), encoding="utf-8")
 
         with patch.object(ex, "ROOT", tmp_project):
             inst = ex.StepExecutor.__new__(ex.StepExecutor)
