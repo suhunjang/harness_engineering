@@ -419,13 +419,21 @@ class StepExecutor:
 
             self._execute_single_step(pending, guardrails)
 
-    # --- phase 리뷰 (finalize 전, advisory) ---
+    # --- phase 리뷰 (finalize 전, 2단계: 리뷰 → 수정) ---
+
+    def _review_claude_argv(self) -> list:
+        """리뷰 에이전트 호출 argv. HARNESS_REVIEW_MODEL이 있으면 다른 모델로 리뷰(독립성↑)."""
+        argv = ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "json"]
+        model = os.environ.get("HARNESS_REVIEW_MODEL", "").strip()
+        if model:
+            argv += ["--model", model]
+        return argv
 
     def _run_review(self):
-        """모든 step 완료 후 phase 전체 변경을 독립 리뷰한다.
+        """모든 step 완료 후 phase 전체 변경을 독립 리뷰한다 (2단계: 리뷰 → 수정).
 
-        비차단(advisory): 리뷰가 문제를 발견해도 phase는 이미 완료 상태다.
-        리뷰 리포트를 phases/{phase}/review.md 산출물로 남기는 것이 목적이다.
+        1단: 리뷰 에이전트가 review.json(구조화)+review.md를 남긴다.
+        2단: severity로 분기 — critical이면 needs-review로 막고, major/minor면 수정.
         git 없는 repo(HARNESS_NO_GIT)에서는 diff 범위를 구할 수 없어 생략한다.
         """
         if self._no_git:
@@ -450,34 +458,40 @@ class StepExecutor:
                 "CRITICAL 규칙 / 빌드 가능. 각 항목 ✅/❌ 표로 출력하고 위반 시 수정안 제시."
             )
 
-        out_rel = f"phases/{self._phase_dir_name}/review.md"
+        out_json = f"phases/{self._phase_dir_name}/review.json"
+        out_md = f"phases/{self._phase_dir_name}/review.md"
         prompt = (
             f"당신은 {self._project} 프로젝트의 코드 리뷰어입니다.\n"
             f"이 phase('{self._phase_name}')가 base 브랜치 대비 만든 변경 전체를 리뷰하세요.\n"
             f"변경 diff는 `git diff {diff_range}`로 확인할 수 있습니다.\n\n"
             f"{checklist}\n\n---\n\n"
-            f"리뷰 결과를 마크다운 표로 작성해 `{out_rel}` 파일에 저장하라. "
-            f"(이 파일 작성 외에 코드를 수정하지 마라 — phase는 이미 완료되었고 리뷰는 advisory다.)"
+            f"리뷰 결과를 두 파일로 저장하라:\n"
+            f"1. `{out_json}` — 아래 JSON 스키마 그대로. severity 는 critical/major/minor 중 하나.\n"
+            f'   {{"findings": [{{"severity": "...", "file": "...", "summary": "...", "fix": "..."}}], '
+            f'"verdict": "clean|has_findings"}}\n'
+            f'   문제가 없으면 findings=[] , verdict="clean".\n'
+            f"2. `{out_md}` — 사람이 읽을 마크다운 표.\n"
+            f"(이 두 파일 작성 외에 코드를 수정하지 마라 — 수정은 별도 단계가 담당한다.)"
         )
 
         with progress_indicator(f"Review: {self._phase_name} ({diff_range})") as pi:
             result = subprocess.run(
-                ["claude", "-p", "--dangerously-skip-permissions",
-                 "--output-format", "json"],
+                self._review_claude_argv(),
                 input=prompt,
                 cwd=self._root, capture_output=True, text=True,
                 encoding="utf-8", timeout=900,
             )
             elapsed = int(pi.elapsed)
 
-        review_path = self._phase_dir / "review.md"
-        if result.returncode == 0 and review_path.exists():
-            print(f"  ✓ Review 완료 → {out_rel} [{elapsed}s]")
+        review_json = self._phase_dir / "review.json"
+        if result.returncode == 0 and review_json.exists():
+            print(f"  ✓ Review 완료 → {out_json} [{elapsed}s]")
         else:
-            # 리뷰는 advisory다. 실패해도 phase 완료를 막지 않는다.
+            # 리뷰 생성 실패는 비차단 — phase 완료를 막지 않는다.
             print(f"  ⚠ Review 단계 실패/생략 (code {result.returncode}) [{elapsed}s] — phase 완료는 유지")
             if result.stderr:
                 print(f"    stderr: {result.stderr[:300]}")
+            return
 
     def _mark_needs_review(self, reason: str):
         """리뷰가 critical을 발견했거나 수정 재검증이 실패한 경우.

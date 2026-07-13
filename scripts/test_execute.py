@@ -646,3 +646,37 @@ class TestNeedsReview:
         idx = json.loads(executor._index_file.read_text(encoding="utf-8"))
         assert idx.get("status") == "needs-review"
         assert idx.get("review_reason") == "critical finding"
+
+
+# ---------------------------------------------------------------------------
+# 리뷰 1단 — 구조화 review.json 생성 + 모델 선택 (파트 2A)
+# ---------------------------------------------------------------------------
+
+class TestReviewArgv:
+    def test_argv_no_model_by_default(self, executor, monkeypatch):
+        monkeypatch.delenv("HARNESS_REVIEW_MODEL", raising=False)
+        argv = executor._review_claude_argv()
+        assert argv[0] == "claude"
+        assert "--model" not in argv
+
+    def test_argv_includes_model_when_set(self, executor, monkeypatch):
+        monkeypatch.setenv("HARNESS_REVIEW_MODEL", "claude-sonnet-5")
+        argv = executor._review_claude_argv()
+        assert "--model" in argv
+        assert argv[argv.index("--model") + 1] == "claude-sonnet-5"
+
+    def test_review_prompt_requests_json(self, executor, monkeypatch):
+        executor._no_git = False
+        monkeypatch.delenv("HARNESS_REVIEW_MODEL", raising=False)
+        captured = {}
+        def fake_run(cmd, **kw):
+            captured["cmd"] = cmd
+            captured["input"] = kw.get("input", "")
+            return MagicMock(returncode=0, stdout="{}", stderr="")
+        executor._run_git = lambda *a: MagicMock(returncode=0, stdout="", stderr="")
+        (executor._phase_dir / "review.json").write_text(
+            '{"findings": [], "verdict": "clean"}', encoding="utf-8")
+        with patch("subprocess.run", side_effect=fake_run):
+            executor._run_review()
+        assert "review.json" in captured["input"]
+        assert "severity" in captured["input"]
