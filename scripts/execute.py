@@ -197,7 +197,8 @@ class StepExecutor:
         for phase in top.get("phases", []):
             if phase.get("dir") == self._phase_dir_name:
                 phase["status"] = status
-                ts_key = {"completed": "completed_at", "error": "failed_at", "blocked": "blocked_at"}.get(status)
+                ts_key = {"completed": "completed_at", "error": "failed_at",
+                          "blocked": "blocked_at", "needs-review": "review_at"}.get(status)
                 if ts_key:
                     phase[ts_key] = ts
                 break
@@ -477,6 +478,21 @@ class StepExecutor:
             print(f"  ⚠ Review 단계 실패/생략 (code {result.returncode}) [{elapsed}s] — phase 완료는 유지")
             if result.stderr:
                 print(f"    stderr: {result.stderr[:300]}")
+
+    def _mark_needs_review(self, reason: str):
+        """리뷰가 critical을 발견했거나 수정 재검증이 실패한 경우.
+        phase를 needs-review로 막고 사람 개입을 요구한 뒤 종료코드 3."""
+        ts = self._stamp()
+        index = self._read_json(self._index_file)
+        index["status"] = "needs-review"
+        index["review_reason"] = reason
+        index["review_at"] = ts
+        self._write_json(self._index_file, index)
+        self._update_top_index("needs-review")
+        print(f"\n  ⚠ Phase '{self._phase_name}' needs review — {reason}")
+        print(f"    See phases/{self._phase_dir_name}/review.json")
+        print(f"    Resolve, then reset status to 'pending'/'completed' to resume.")
+        sys.exit(3)
 
     def _finalize(self):
         index = self._read_json(self._index_file)

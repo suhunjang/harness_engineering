@@ -618,3 +618,31 @@ class TestCheckBlockers:
         with pytest.raises(SystemExit) as exc_info:
             inst._check_blockers()
         assert exc_info.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# needs-review 상태 + 종료코드 3 (파트 2A — 리뷰 게이트)
+# ---------------------------------------------------------------------------
+
+class TestNeedsReview:
+    def test_update_top_index_needs_review(self, executor, top_index):
+        executor._top_index_file = top_index
+        executor._update_top_index("needs-review")
+        data = json.loads(top_index.read_text(encoding="utf-8"))
+        mvp = next(p for p in data["phases"] if p["dir"] == "0-mvp")
+        assert mvp["status"] == "needs-review"
+        assert "review_at" in mvp
+
+    def test_mark_needs_review_exits_3(self, executor, top_index):
+        executor._top_index_file = top_index
+        with pytest.raises(SystemExit) as exc:
+            executor._mark_needs_review("critical finding")
+        assert exc.value.code == 3
+
+    def test_mark_needs_review_sets_task_status(self, executor, top_index):
+        executor._top_index_file = top_index
+        with pytest.raises(SystemExit):
+            executor._mark_needs_review("critical finding")
+        idx = json.loads(executor._index_file.read_text(encoding="utf-8"))
+        assert idx.get("status") == "needs-review"
+        assert idx.get("review_reason") == "critical finding"
