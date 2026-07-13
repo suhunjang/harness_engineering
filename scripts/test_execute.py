@@ -680,3 +680,67 @@ class TestReviewArgv:
             executor._run_review()
         assert "review.json" in captured["input"]
         assert "severity" in captured["input"]
+
+
+# ---------------------------------------------------------------------------
+# 리뷰 2단 — severity 분기 + 수정 에이전트 + 게이트 (파트 2A)
+# ---------------------------------------------------------------------------
+
+class TestReviewGate:
+    def _seed_review(self, executor, obj):
+        (executor._phase_dir / "review.json").write_text(
+            json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+
+    def test_critical_marks_needs_review(self, executor, top_index, monkeypatch):
+        executor._no_git = False
+        executor._top_index_file = top_index
+        executor._run_git = lambda *a: MagicMock(returncode=0, stdout="", stderr="")
+        monkeypatch.delenv("HARNESS_REVIEW_MODEL", raising=False)
+        self._seed_review(executor, {"findings": [
+            {"severity": "critical", "file": "a.py", "summary": "x", "fix": "y"}],
+            "verdict": "has_findings"})
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="{}", stderr="")):
+            with pytest.raises(SystemExit) as exc:
+                executor._run_review()
+        assert exc.value.code == 3
+
+    def test_minor_only_calls_fixer(self, executor, monkeypatch):
+        executor._no_git = False
+        executor._run_git = lambda *a: MagicMock(returncode=0, stdout="", stderr="")
+        monkeypatch.delenv("HARNESS_REVIEW_MODEL", raising=False)
+        self._seed_review(executor, {"findings": [
+            {"severity": "minor", "file": "a.py", "summary": "x", "fix": "y"}],
+            "verdict": "has_findings"})
+        called = {"fix": False}
+        def fake_fix(findings):
+            called["fix"] = True
+            return True
+        executor._apply_review_fixes = fake_fix
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="{}", stderr="")):
+            executor._run_review()
+        assert called["fix"] is True
+
+    def test_clean_skips_fixer(self, executor, monkeypatch):
+        executor._no_git = False
+        executor._run_git = lambda *a: MagicMock(returncode=0, stdout="", stderr="")
+        monkeypatch.delenv("HARNESS_REVIEW_MODEL", raising=False)
+        self._seed_review(executor, {"findings": [], "verdict": "clean"})
+        called = {"fix": False}
+        executor._apply_review_fixes = lambda f: called.__setitem__("fix", True) or True
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="{}", stderr="")):
+            executor._run_review()
+        assert called["fix"] is False
+
+    def test_fixer_revalidation_fail_marks_needs_review(self, executor, top_index, monkeypatch):
+        executor._no_git = False
+        executor._top_index_file = top_index
+        executor._run_git = lambda *a: MagicMock(returncode=0, stdout="", stderr="")
+        monkeypatch.delenv("HARNESS_REVIEW_MODEL", raising=False)
+        self._seed_review(executor, {"findings": [
+            {"severity": "major", "file": "a.py", "summary": "x", "fix": "y"}],
+            "verdict": "has_findings"})
+        executor._apply_review_fixes = lambda f: False  # 재검증 실패
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="{}", stderr="")):
+            with pytest.raises(SystemExit) as exc:
+                executor._run_review()
+        assert exc.value.code == 3

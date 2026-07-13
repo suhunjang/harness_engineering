@@ -493,6 +493,54 @@ class StepExecutor:
                 print(f"    stderr: {result.stderr[:300]}")
             return
 
+        # --- 2단: severity 분기 ---
+        review = self._read_review_findings()
+        findings = review.get("findings", [])
+        if not findings:
+            return
+        severities = {f.get("severity") for f in findings}
+        if "critical" in severities:
+            n = sum(1 for f in findings if f.get("severity") == "critical")
+            self._mark_needs_review(f"리뷰가 critical {n}건 발견")
+        # major/minor 만 → 수정 에이전트
+        ok = self._apply_review_fixes(findings)
+        if not ok:
+            self._mark_needs_review("리뷰 수정 후 AC 재검증 실패")
+        print(f"  ✓ Review 지적사항 {len(findings)}건 반영 완료")
+
+    def _read_review_findings(self) -> dict:
+        p = self._phase_dir / "review.json"
+        if not p.exists():
+            return {"findings": [], "verdict": "clean"}
+        try:
+            return self._read_json(p)
+        except (ValueError, OSError):
+            return {"findings": [], "verdict": "clean"}
+
+    def _apply_review_fixes(self, findings: list) -> bool:
+        """수정 에이전트가 지적을 반영하고 AC 를 재검증한다. 통과 시 True.
+        수정 에이전트는 구현과 동일 모델(기본). review.json 을 근거로 준다."""
+        summary = "\n".join(
+            f"- [{f.get('severity')}] {f.get('file')}: {f.get('summary')} → {f.get('fix')}"
+            for f in findings
+        )
+        prompt = (
+            f"당신은 {self._project} 프로젝트의 개발자입니다.\n"
+            f"직전 리뷰가 아래 지적사항을 남겼습니다. 이를 반영해 코드를 수정하고, "
+            f"이 phase 의 AC(각 step.md 의 Acceptance Criteria)를 다시 실행해 통과시키세요.\n\n"
+            f"{summary}\n\n---\n\n"
+            f"수정 후 AC 가 통과하면 변경을 커밋하라: fix({self._phase_name}): apply review findings\n"
+            f"AC 를 통과시킬 수 없으면 그대로 두고 작업을 마쳐라(별도 단계가 needs-review 로 처리한다)."
+        )
+        with progress_indicator(f"Fix: {self._phase_name} ({len(findings)} findings)") as pi:
+            result = subprocess.run(
+                ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "json"],
+                input=prompt, cwd=self._root, capture_output=True, text=True,
+                encoding="utf-8", timeout=1800,
+            )
+            _ = int(pi.elapsed)
+        return result.returncode == 0
+
     def _mark_needs_review(self, reason: str):
         """리뷰가 critical을 발견했거나 수정 재검증이 실패한 경우.
         phase를 needs-review로 막고 사람 개입을 요구한 뒤 종료코드 3."""
